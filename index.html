@@ -755,7 +755,7 @@ V[5].rev=()=>'<div class="hero">'+hd(6,'Vos <b>plans</b>')+guide('✓ Plans et i
 V[6].cfg=()=>'<div class="hero">'+hd(7,'Les <b>vidéos</b>')+
   '<p class="sub">Chaque image de plan est transformée en vidéo par Agnès. La file d\'attente vidéo est souvent saturée : l\'app envoie les plans un par un, et si c\'est plein elle attend toute seule (3, 6, 12, 24… minutes) avant de réessayer. <b>Gardez cet onglet ouvert.</b> En attendant, regardez le film en « animatic » (images + voix).</p>'+
   '<div class="cd" id="qp" style="margin:12px 0"></div>'+
-  '<div class="rw">'+btn('play','🎬 Voir le film maintenant')+btn('export','Exporter le projet','sm')+'</div>'+
+  '<div class="rw">'+btn('play','🎬 Voir le film maintenant')+btn('mp4','Exporter le film en MP4','big')+btn('export','Exporter le projet','sm')+'</div>'+
   '<div class="kp" id="kp"></div>'+
   '<div class="grid" id="tiles" style="margin-top:12px;grid-template-columns:repeat(auto-fill,minmax(210px,1fr))">'+shots().map((x,i)=>tile(x.h,i+1)).join('')+'</div>'+
   foot(btn('go','← Précédent','','data-n="5"'))+'</div>';
@@ -808,7 +808,107 @@ function qui(){
   if(e.dataset.sig!=sig){e.dataset.sig=sig;e.innerHTML=qHtml(ok,left)}
   const cd=$('#cd');if(cd)cd.textContent=fmt((Q.next-n)/1000);
 }
+let mp4Job = null;
+
+function updateMp4Button() {
+  const button = document.querySelector('[data-a="mp4"]');
+  if (!button) return;
+  const plans = shots();
+  const ready = plans.filter(({h}) => h.video).length;
+  button.disabled = !!mp4Job || !plans.length || ready !== plans.length;
+  button.textContent = mp4Job || (ready === plans.length && ready
+    ? 'Exporter le film en MP4'
+    : 'Exporter en MP4 · ' + ready + '/' + plans.length + ' plans prêts');
+}
+
+async function assembleMp4(library, urls, progress) {
+  const {Input, ALL_FORMATS, BlobSource, Output, Mp4OutputFormat, BufferTarget,
+    EncodedVideoPacketSource, EncodedAudioPacketSource, EncodedPacketSink} = library;
+  const output = new Output({format: new Mp4OutputFormat(), target: new BufferTarget()});
+  const sources = {};
+  const signatures = {};
+  let offset = 0;
+  let started = false;
+  try {
+    for (const [index, url] of urls.entries()) {
+      progress('Assemblage du plan ' + (index + 1) + '/' + urls.length);
+      const response = await fetch(url);
+      if (!response.ok) throw new Error('Plan ' + (index + 1) + ' inaccessible (HTTP ' + response.status + ')');
+      const input = new Input({formats: ALL_FORMATS, source: new BlobSource(await response.blob())});
+      try {
+        const video = await input.getPrimaryVideoTrack();
+        if (!video) throw new Error('Piste vidéo absente du plan ' + (index + 1));
+        const audio = await input.getPrimaryAudioTrack();
+        const tracks = {video, audio};
+        const configs = {};
+        for (const [type, track] of Object.entries(tracks)) {
+          const config = track && await track.getDecoderConfig();
+          configs[type] = config;
+          const signature = config && JSON.stringify([config.codec, config.codedWidth, config.codedHeight,
+            config.sampleRate, config.numberOfChannels, Array.from(new Uint8Array(config.description || 0)),
+            type === 'video' && await track.getRotation()]);
+          if (index && signatures[type] !== signature)
+            throw new Error('Le format ' + type + ' change au plan ' + (index + 1) + '. Utilisez les mêmes réglages pour tous les plans.');
+          signatures[type] = signature;
+          if (!index && track) {
+            if (!config) throw new Error('Codec inconnu');
+            const codec = await track.getCodec();
+            sources[type] = type === 'video' ? new EncodedVideoPacketSource(codec) : new EncodedAudioPacketSource(codec);
+            if (type === 'video') output.addVideoTrack(sources.video, {rotation: await video.getRotation()});
+            else output.addAudioTrack(sources.audio);
+          }
+        }
+        if (!started) {await output.start(); started = true}
+        const active = Object.entries(tracks).filter(([,track]) => track);
+        const first = Math.min(...await Promise.all(active.map(([,track]) => track.getFirstTimestamp())));
+        let end = first;
+        for (const [type, track] of active) {
+          let count = 0;
+          for await (const packet of new EncodedPacketSink(track).packets()) {
+            end = Math.max(end, packet.timestamp + packet.duration);
+            await sources[type].add(packet.clone({timestamp: offset + packet.timestamp - first}),
+              count++ ? undefined : {decoderConfig: configs[type]});
+          }
+          if (!count) throw new Error('Piste vide au plan ' + (index + 1));
+        }
+        offset += end - first;
+      } finally {input.dispose()}
+    }
+    await output.finalize();
+    return new Blob([output.target.buffer], {type:'video/mp4'});
+  } catch (error) {
+    if (started && output.state === 'started') await output.cancel();
+    throw error;
+  }
+}
+
+async function exportFilmMp4() {
+  const urls = shots().map(({h}) => h.video);
+  if (mp4Job || !urls.length || urls.some(url => !url)) return;
+  const filename = (P.title || 'Film') + '.mp4';
+  const progress = message => {mp4Job = message; updateMp4Button()};
+  progress('Préparation du MP4…');
+  let moduleUrl;
+  try {
+    const response = await fetch('https://cdn.jsdelivr.net/npm/mediabunny@1.66.5/dist/bundles/mediabunny.min.mjs',
+      {integrity:'sha384-lGQS7kMhRrcSWHDRsfzxMUtCCuADZSvB4rMVOyZCcCRXj9PNHimbqA6V7cIF2cZz'});
+    if (!response.ok) throw new Error('Module MP4 indisponible');
+    moduleUrl = URL.createObjectURL(new Blob([await response.arrayBuffer()], {type:'text/javascript'}));
+    const blob = await assembleMp4(await import(moduleUrl), urls, progress);
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = filename;
+    document.body.append(link); link.click(); link.remove();
+    setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+    toast('MP4 prêt · ' + filename);
+  } finally {
+    if (moduleUrl) URL.revokeObjectURL(moduleUrl);
+    mp4Job = null; updateMp4Button();
+  }
+}
+
 function stats(){
+  updateMp4Button();
   const a=shots(),k=$('#kp');
   if(!k)return;
   const n=s=>a.filter(x=>x.h.vst==s&&x.h.img).length;
@@ -823,7 +923,7 @@ async function launch(h,s){
   const D=dims();
   const body=free
     ?{model:VID.free,prompt:vp(h,s),num_frames:97,frame_rate:12,width:D[0],height:D[1],image:fr}
-    :{model:VID.plan,prompt:vp(h,s),seconds:'10',mode:'keyframe',size:'720P',aspect_ratio:P.ratio,first_frame:fr};
+    :{model:VID.plan,prompt:vp(h,s),seconds:'10',mode:'keyframe',size:'720P',first_frame:fr};
   h.vst='run';h.msg='envoi…';h.err='';refresh(h.id);
   let r;
   try{r=await fetch(API+'/videos',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+o.k},body:JSON.stringify(body)})}
@@ -1040,6 +1140,7 @@ async function onClick(e){
   else if(a=='retry'){const f=find(id);f.o.vst='wait';f.o.err='';Q.on=true;if(Q.st=='paused'||Q.st=='idle')Q.st='run';refresh(id);qui()}
   else if(a=='play')play();
   else if(a=='stopplay')stopPlay();
+  else if(a=='mp4')await exportFilmMp4();
   else if(a=='export'){
     const u=URL.createObjectURL(new Blob([JSON.stringify(P)],{type:'application/json'}));
     const l=document.createElement('a');
